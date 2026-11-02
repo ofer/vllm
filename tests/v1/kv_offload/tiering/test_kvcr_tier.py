@@ -13,7 +13,13 @@ import pytest
 pytest.importorskip("kvcr")
 
 from kvcr import KVCRBindings
-from kvcr.config import G3Options, KVCRBackendConfigs, KVCRConfig, KVCRGuardConfig
+from kvcr.config import (
+    G3Options,
+    KVCRBackendConfigs,
+    KVCRConfig,
+    KVCRGuardConfig,
+    NixlMosaicG3Options,
+)
 from kvcr.policy import FIFOPolicy, G3FIFOPolicy, G3LRUPolicy, LRUPolicy
 from kvcr.types import (
     BlockKey,
@@ -190,11 +196,14 @@ def _make_tier(
     self_describing_kv_events: bool = False,
     policy: str | None = None,
     g3: dict[str, object] | None = None,
+    nixlmosaic_g3: dict[str, object] | None = None,
+    forbid_resources: bool = False,
     control_ports: list[int] | None = None,
     data_parallel_rank_local: int | None = None,
     backpressure: dict[str, Any] | None = None,
 ) -> KVCRSecondaryTierManager:
     def make_control(_bind_host, bind_port, advertise_host):
+        assert not forbid_resources, "invalid config acquired control resources"
         return _StubControlChannel(f"tcp://{advertise_host}:{int(bind_port)}")
 
     def make_kvcr(config, bindings, backend_configs, guard_config):
@@ -223,6 +232,7 @@ def _make_tier(
         "compatibility_digest": compatibility_digest,
         "policy": policy,
         "g3": g3,
+        "nixlmosaic_g3": nixlmosaic_g3,
         "local_dram_backend": "UCX",
         "remote_fw_dram_backend": "UCX",
     }
@@ -340,6 +350,62 @@ def test_kvcr_tier_converts_g3_paths(monkeypatch, tmp_path):
         paths=(path,),
         capacity_bytes_per_file=64,
     )
+
+
+@pytest.mark.parametrize("events_enabled", [False, True])
+def test_kvcr_tier_accepts_mosaic_through_factory(monkeypatch, events_enabled):
+    """Select Mosaic in KVCR while retaining framework-owned load destinations."""
+    kvcr = RecordingKVCR()
+    config = {
+        "agent_config": {"name": "test-mosaic", "disks": []},
+        "namespace": "vllm.test.hex-v1",
+    }
+    tier = _make_tier(
+        monkeypatch,
+        kvcr,
+        nixlmosaic_g3=config,
+        enable_kv_cache_events=events_enabled,
+        self_describing_kv_events=events_enabled,
+    )
+    assert kvcr.backend_configs.g3 is None
+    assert kvcr.backend_configs.nixlmosaic_g3 == NixlMosaicG3Options(**config)
+    tier.shutdown()
+
+
+def test_kvcr_tier_rejects_both_storage_backends_before_resources(monkeypatch):
+    """Reject ambiguous storage before control sockets or local mappings exist."""
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        _make_tier(
+            monkeypatch,
+            RecordingKVCR(),
+            g3={},
+            nixlmosaic_g3={},
+            secondary_g2_slots=1,
+            forbid_resources=True,
+        )
+
+
+def test_kvcr_tier_rejects_malformed_mosaic_before_resources(monkeypatch):
+    """Invalid Mosaic options cannot leave a control channel or pool behind."""
+    with pytest.raises(TypeError, match="namespace"):
+        _make_tier(
+            monkeypatch,
+            RecordingKVCR(),
+            nixlmosaic_g3={"agent_config": {}},
+            forbid_resources=True,
+        )
+
+
+def test_kvcr_tier_mosaic_requires_self_describing_events_before_resources(monkeypatch):
+    """Mosaic's inventory has the same event contract as file-backed G3."""
+    with pytest.raises(ValueError, match="self_describing_kv_events"):
+        _make_tier(
+            monkeypatch,
+            RecordingKVCR(),
+            nixlmosaic_g3={"agent_config": {}},
+            enable_kv_cache_events=True,
+            forbid_resources=True,
+        )
 
 
 @pytest.mark.parametrize(

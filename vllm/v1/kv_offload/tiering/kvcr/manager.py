@@ -19,7 +19,6 @@ from kvcr import (
     TRANSFER_BLOCKS_METRIC,
     TRANSFER_BYTES_METRIC,
     KVCRBindings,
-    ZmqPeerControlChannel,
 )
 from kvcr.config import (
     G3Options,
@@ -28,8 +27,10 @@ from kvcr.config import (
     KVCRConfig,
     KVCRGuardConfig,
     LocalDramOptions,
+    NixlMosaicG3Options,
     RemoteFWDramOptions,
 )
+from kvcr.control_channels import ZmqPeerControlChannel
 from kvcr.policy import (
     FIFOPolicy,
     G3FIFOPolicy,
@@ -304,6 +305,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         compatibility_digest: str | None = None,
         policy: str | None = None,
         g3: dict[str, Any] | None = None,
+        nixlmosaic_g3: dict[str, Any] | None = None,
         local_dram_backend: str = "UCX",
         remote_fw_dram_backend: str = "UCX",
         backpressure_detector: "BackpressureDetector | None" = None,
@@ -311,6 +313,8 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         super().__init__(
             offloading_spec, primary_kv_view, tier_type, backpressure_detector
         )
+        if g3 is not None and nixlmosaic_g3 is not None:
+            raise ValueError("g3 and nixlmosaic_g3 are mutually exclusive")
         selected_policy = _resolve_policy(policy)
         if (kvcr_service_socket_path is None) != (compatibility_digest is None):
             raise ValueError(
@@ -332,12 +336,16 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 secondary_g2_slots > 0
                 or kvcr_service_socket_path is not None
                 or g3 is not None
+                or nixlmosaic_g3 is not None
             )
             and not self_describing_events
         ):
             raise ValueError(
                 "KVCR local G2/G3 inventory requires self_describing_kv_events"
             )
+        mosaic_config = (
+            NixlMosaicG3Options(**nixlmosaic_g3) if nixlmosaic_g3 is not None else None
+        )
         self._key_adapter: KeyAdapter = _VllmKeyAdapter()
         advertise_host = control_advertise_host or socket.gethostname()
         dp_local_rank = offloading_spec.config.parallel.data_parallel_rank_local
@@ -448,6 +456,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                     ],
                     local_dram=local_dram,
                     g3=g3_config,
+                    nixlmosaic_g3=mosaic_config,
                     remote_fw_dram=RemoteFWDramOptions(
                         eager_ctrl_connect=eager_ctrl_connect,
                         opportunistic_query=opportunistic_query,
