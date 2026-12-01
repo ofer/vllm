@@ -7,6 +7,7 @@ import pytest
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import ReqContext, StoreTrigger, make_offload_key
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.fs.factory import FSWorkerFactory
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 
 
@@ -17,6 +18,15 @@ def _make_spec(root_dir, **extra_config) -> FSOffloadingSpec:
             cpu_bytes_to_use=None,
             extra_config={"root_dir": str(root_dir), **extra_config},
         )
+    )
+
+
+def test_builtin_worker_selection_is_lazy(tmp_path):
+    assert FSWorkerFactory.get_worker_cls({}).__name__ == "GDSOffloadingWorker"
+    spec = _make_spec(tmp_path, fs_backend="nixl")
+    assert spec.root_dir == str(tmp_path)
+    assert FSWorkerFactory.get_worker_cls({"fs_backend": "nixl"}).__name__ == (
+        "NixlOffloadingWorker"
     )
 
 

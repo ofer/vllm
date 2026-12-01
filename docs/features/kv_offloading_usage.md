@@ -112,7 +112,7 @@ Secondary tiers are not supported yet on engines whose workers span several node
 
 ## Direct Storage Setup
 
-Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`; the only backend is `gds`, which uses NVIDIA GPUDirect Storage (cuFile) and requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.
+Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. Set the worker backend with `fs_backend`. The default, `gds`, uses NVIDIA GPUDirect Storage (cuFile) and requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.
 
 ```bash
 vllm serve <model> \
@@ -130,6 +130,31 @@ vllm serve <model> \
 
 Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model and parallel configuration are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
 
+The direct filesystem worker also supports the experimental `nixl` backend on
+NVIDIA CUDA systems with NIXL 1.3.0 or newer, libcufile 1.14 or newer, and a
+GDS-capable filesystem. It currently supports the NIXL `GDS_MT` plugin. Install
+a CUDA-compatible NIXL build with the selected plugin and configure it with,
+for example:
+
+```json
+{
+  "spec_name": "FSOffloadingSpec",
+  "fs_backend": "nixl",
+  "root_dir": "/mnt/nvme/kv_cache",
+  "nixl_plugin": "GDS_MT",
+  "nixl_plugin_params": {"thread_count": "32"}
+}
+```
+
+`nixl_plugin_params` is a string-to-string map passed to the plugin. It defaults
+to an empty map. The plugin must support both GPU and file memory. The backend
+requires 4 KiB-aligned KV addresses, page sizes, and strides, and equal page
+sizes within each KV group. Unsupported layouts fail at startup. The worker
+runs a byte-checked round trip on `root_dir` at startup with cuFile compatibility
+mode disabled. For ext4, mount with the explicit `data=ordered` option required
+by GDS. Qualify the mount for direct GPU I/O before using it. Cache files share
+the existing filesystem layout with the `gds` worker.
+
 ## `kv_connector_extra_config` Reference
 
 | Key | Required | Default | Scope | Notes |
@@ -138,8 +163,10 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `cpu_bytes_to_use` | yes | — | both | Total bytes of host memory reserved for the CPU tier across all workers (not per-worker). Not used by `FSOffloadingSpec`. |
 | `fs_index_size` | no | `100000` | direct storage | Number of known file keys `FSOffloadingSpec` remembers in memory. |
 | `root_dir` | yes | — | direct storage | Directory holding the block files for `FSOffloadingSpec`. |
-| `fs_backend` | no | `gds` | direct storage | Worker backend for `FSOffloadingSpec`. The only built-in backend is `gds`. |
+| `fs_backend` | no | `gds` | direct storage | Worker backend for `FSOffloadingSpec`. Built-in backends are `gds` and `nixl`. |
 | `fs_backend_module_path` | no | — | direct storage | Python import path for a custom `FSOffloadingWorker` class named by `fs_backend`. Required only when `fs_backend` is not built-in (advanced). |
+| `nixl_plugin` | no | `GDS_MT` | direct storage | NIXL storage plugin used by the `nixl` backend. |
+| `nixl_plugin_params` | no | `{}` | direct storage | String-to-string initialization parameters passed to the NIXL plugin. |
 | `gds_max_io_threads` | no | `32` | direct storage | Thread pool size for the `gds` backend's cuFile calls. |
 | `block_size` | no | GPU block size | both | Offloaded block size in tokens; must be a multiple of the GPU block size. Mutually exclusive with `blocks_per_chunk`. |
 | `blocks_per_chunk` | no | `1` | both | Offloaded chunk size in GPU blocks; must be > 0. Alternative to `block_size` for models whose KV cache groups have different block sizes. |
