@@ -319,7 +319,7 @@ class NixlOffloadingWorker(FSOffloadingWorker):
 
     def _run(self, agent_cls, config_cls, params) -> None:
         active: list[_Job] = []
-        registrations = []
+        vram_registration = None
         agent = None
         current_job = None
         try:
@@ -339,10 +339,9 @@ class NixlOffloadingWorker(FSOffloadingWorker):
                     f"NIXL plugin {self._plugin!r} requires VRAM_SEG and FILE_SEG; "
                     f"got {mem_types}"
                 )
-            for entry in self._ranges:
-                registrations.append(
-                    agent.register_memory([entry], "VRAM", [self._plugin])
-                )
+            vram_registration = agent.register_memory(
+                self._ranges, "VRAM", [self._plugin]
+            )
             file_ids = count(1)
             self._started.set_result(None)
             while True:
@@ -397,10 +396,9 @@ class NixlOffloadingWorker(FSOffloadingWorker):
                     self._stopping = True
         finally:
             if self._retained:
-                self._retained_agent = (agent, registrations)
-            elif agent is not None:
-                for registration in reversed(registrations):
-                    agent.deregister_memory(registration, [self._plugin])
+                self._retained_agent = (agent, vram_registration)
+            elif agent is not None and vram_registration is not None:
+                agent.deregister_memory(vram_registration, [self._plugin])
 
     def shutdown_dispatch(self) -> None:
         with self._condition:

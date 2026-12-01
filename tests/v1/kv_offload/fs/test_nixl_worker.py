@@ -133,7 +133,10 @@ def setup(monkeypatch, tmp_path):
     backing = torch.zeros(5 * 4096, dtype=torch.uint8)
     offset = -backing.data_ptr() % 4096
     tensor = backing[offset : offset + 4 * 4096].view(4, 4096)
-    caches = CanonicalKVCaches([CanonicalKVCacheTensor(tensor, 4096)], [])
+    caches = CanonicalKVCaches(
+        [CanonicalKVCacheTensor(t, 4096) for t in (tensor, torch.empty_like(tensor))],
+        [],
+    )
     mapper = FileMapper(
         root_dir=str(tmp_path),
         model_name="test",
@@ -241,7 +244,11 @@ def test_failed_probe_registration_cleans_up(setup, tmp_path):
         make()
     agent = FakeAgent.instances[-1]
     assert not agent.files
-    assert any(call[:2] == ("deregister", "VRAM") for call in agent.calls)
+    registered = [call[2] for call in agent.calls if call[:2] == ("register", "VRAM")]
+    assert len(registered) == 1 and len(registered[0]) == 2
+    assert [
+        call[2] for call in agent.calls if call[:2] == ("deregister", "VRAM")
+    ] == registered
     assert not list(tmp_path.glob("*.tmp"))
 
 
