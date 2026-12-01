@@ -4,6 +4,7 @@
 
 import ctypes
 import os
+import sys
 import threading
 
 import numpy as np
@@ -20,7 +21,6 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
-from vllm.v1.kv_offload.fs.gds import cufile_bindings
 from vllm.v1.kv_offload.fs.nixl.worker import NixlOffloadingWorker
 from vllm.v1.kv_offload.fs.worker import FileOp
 
@@ -127,7 +127,7 @@ def setup(monkeypatch, tmp_path):
     monkeypatch.setattr(nixl_utils, "check_nixl_version", lambda version: None)
     monkeypatch.setattr(nixl_utils, "NixlWrapper", FakeAgent)
     monkeypatch.setattr(nixl_utils, "nixl_agent_config", lambda **kwargs: kwargs)
-    monkeypatch.setattr(cufile_bindings, "cuFileSetParameterBool", lambda *args: None)
+    monkeypatch.setitem(sys.modules, "vllm.v1.kv_offload.fs.gds.cufile_bindings", None)
     monkeypatch.setattr(torch, "Event", FakeEvent)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda device: None)
     backing = torch.zeros(5 * 4096, dtype=torch.uint8)
@@ -196,16 +196,9 @@ def test_missing_plugin_fails_at_startup(setup):
         make()
 
 
-def test_other_storage_plugin_uses_path_mode(setup, monkeypatch, tmp_path):
+def test_other_storage_plugin_uses_path_mode(setup, tmp_path):
     make, _ = setup
     FakeAgent.plugins.append("CUSTOM_STORAGE")
-
-    def unexpected_cufile_call(*args):
-        pytest.fail("A non-GDS backend should not initialize cuFile")
-
-    monkeypatch.setattr(
-        cufile_bindings, "cuFileSetParameterBool", unexpected_cufile_call
-    )
     params = {"custom_parameter": "enabled"}
     worker = make(nixl_plugin="CUSTOM_STORAGE", nixl_plugin_params=params)
     try:
@@ -218,37 +211,6 @@ def test_other_storage_plugin_uses_path_mode(setup, monkeypatch, tmp_path):
         assert paths[0].startswith(f"rw,direct:{tmp_path}/")
         assert paths[0].endswith(".tmp")
         assert paths[1].startswith(f"ro,direct:{tmp_path}/")
-        assert not agent.files
-    finally:
-        worker.shutdown()
-
-
-def test_gds_splits_transfers_into_single_native_batches(setup, tmp_path):
-    make, tensor = setup
-    FakeAgent.plugins.append("GDS")
-    worker = make(
-        nixl_plugin="GDS",
-        nixl_plugin_params={
-            "batch_pool_size": "1",
-            "batch_limit": "1",
-            "max_request_size": "4096",
-        },
-    )
-    try:
-        agent = FakeAgent.instances[-1]
-        agent.calls.clear()
-        agent.gate = threading.Event()
-        agent.gate.set()
-        tensor[0].fill_(19)
-        tensor[1].fill_(27)
-        path = tmp_path / "cache"
-        op = FileOp(tensor[0].data_ptr(), 8192, 4096)
-        worker.submit_io([(str(path), [op])], True, FakeEvent())[0].result(timeout=5)
-
-        transfers = [call for call in agent.calls if call[0] == "transfer"]
-        assert [call[3] for call in transfers] == [[(4096, 4096, 1)], [(8192, 4096, 1)]]
-        assert sum(call[0] == "release" for call in agent.calls) == 2
-        assert path.read_bytes()[4096:] == bytes([19]) * 4096 + bytes([27]) * 4096
         assert not agent.files
     finally:
         worker.shutdown()
@@ -283,17 +245,19 @@ def test_failed_probe_registration_cleans_up(setup, tmp_path):
     assert not list(tmp_path.glob("*.tmp"))
 
 
-def test_unaligned_transfer_is_rejected(setup, tmp_path):
+def test_transfer_geometry_is_left_to_the_plugin(setup, tmp_path):
     make, tensor = setup
     worker = make()
-    op = FileOp(tensor[0].data_ptr(), 4095, 0)
-    completion = worker.submit_io(
-        [(str(tmp_path / "unaligned"), [op])], True, FakeEvent()
-    )[0]
-    with pytest.raises(RuntimeError, match="outside registered KV storage"):
-        completion.result(timeout=5)
-    assert not (tmp_path / "unaligned").exists()
-    worker.shutdown()
+    try:
+        path = str(tmp_path / "cache")
+        tensor[0, 1:128].fill_(41)
+        op = FileOp(tensor[0].data_ptr() + 1, 127, 3)
+        worker.submit_io([(path, [op])], True, FakeEvent())[0].result(timeout=5)
+        tensor[0].zero_()
+        worker.submit_io([(path, [op])], False, FakeEvent())[0].result(timeout=5)
+        assert torch.all(tensor[0, 1:128] == 41)
+    finally:
+        worker.shutdown()
 
 
 def test_truncated_load_does_not_prevent_another_file_from_completing(setup, tmp_path):

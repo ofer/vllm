@@ -7,10 +7,8 @@ import os
 import threading
 import uuid
 from collections import deque
-from collections.abc import Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass
-from itertools import islice
 from typing import Any
 
 import torch
@@ -23,7 +21,6 @@ from vllm.v1.kv_offload.fs.worker import FileOp, FSOffloadingWorker
 
 _MAX_ACTIVE_FILES = 32
 _MAX_FILE_OPS = 4096
-_ALIGNMENT = 4096
 logger = init_logger(__name__)
 
 
@@ -38,7 +35,6 @@ class _Job:
     temp_path: str | None = None
     registration: Any = None
     handle: Any = None
-    remaining_ops: Iterator[FileOp] | None = None
 
 
 class NixlOffloadingWorker(FSOffloadingWorker):
@@ -85,23 +81,6 @@ class NixlOffloadingWorker(FSOffloadingWorker):
         ):
             raise ValueError("nixl_plugin_params must be a string-to-string map")
 
-        self._max_active_files = _MAX_ACTIVE_FILES
-        self._gds_batch_limit = 0
-        self._gds_request_size = 0
-        if plugin == "GDS":
-            # Keep each NIXL request within one cuFile batch and stay within
-            # the plugin's shared pool. Older releases can lose completion
-            # errors or recycle a live batch when a request spans batches.
-            self._max_active_files = min(
-                _MAX_ACTIVE_FILES, self._gds_param(params, "batch_pool_size", 16)
-            )
-            self._gds_batch_limit = self._gds_param(params, "batch_limit", 128)
-            self._gds_request_size = self._gds_param(
-                params, "max_request_size", 16 * 1024 * 1024
-            )
-            if self._gds_request_size % _ALIGNMENT:
-                raise ValueError("GDS max_request_size must be 4 KiB-aligned")
-
         self._device = device
         self._kv_caches = kv_caches
         self._plugin = plugin
@@ -131,29 +110,6 @@ class NixlOffloadingWorker(FSOffloadingWorker):
             raise
 
     @staticmethod
-    def _gds_param(params: dict[str, str], name: str, default: int) -> int:
-        raw = params.get(name, str(default))
-        if not raw.isascii() or not raw.isdecimal() or not 0 < int(raw) < 2**32:
-            raise ValueError(f"GDS {name} must be a positive unsigned integer")
-        return int(raw)
-
-    @staticmethod
-    def _disable_cufile_compat_mode() -> None:
-        from vllm.v1.kv_offload.fs.gds.cufile_bindings import (
-            CUfileBoolConfigParameter,
-            cuFileSetParameterBool,
-        )
-
-        cuFileSetParameterBool(
-            CUfileBoolConfigParameter.CUFILE_PARAM_PROPERTIES_ALLOW_COMPAT_MODE,
-            False,
-        )
-        cuFileSetParameterBool(
-            CUfileBoolConfigParameter.CUFILE_PARAM_FORCE_COMPAT_MODE,
-            False,
-        )
-
-    @staticmethod
     def _storage_ranges(device: torch.device, caches: CanonicalKVCaches):
         ranges = {}
         for kv in caches.tensors:
@@ -166,10 +122,8 @@ class NixlOffloadingWorker(FSOffloadingWorker):
             if (
                 tensor.ndim == 0
                 or tensor.shape[0] == 0
+                or row_size <= 0
                 or tensor.stride(0) < row_size
-                or tensor.data_ptr() % _ALIGNMENT
-                or tensor.stride(0) % _ALIGNMENT
-                or row_size % _ALIGNMENT
                 or tensor.data_ptr() < start
                 or tensor.data_ptr()
                 + (tensor.shape[0] - 1) * tensor.stride(0)
@@ -178,14 +132,6 @@ class NixlOffloadingWorker(FSOffloadingWorker):
             ):
                 raise ValueError("Invalid KV tensor storage span or row stride")
             ranges[(start, size)] = (start, size, device.index, "")
-        if any(
-            ref.page_size_bytes % _ALIGNMENT
-            for group in caches.group_data_refs
-            for ref in group
-        ):
-            raise ValueError(
-                "NIXL filesystem offloading requires 4 KiB aligned KV page sizes"
-            )
         if any(
             len({ref.page_size_bytes for ref in group}) > 1
             for group in caches.group_data_refs
@@ -254,9 +200,6 @@ class NixlOffloadingWorker(FSOffloadingWorker):
             if (
                 op.size_bytes <= 0
                 or op.file_offset < 0
-                or op.device_ptr % _ALIGNMENT
-                or op.size_bytes % _ALIGNMENT
-                or op.file_offset % _ALIGNMENT
                 or not any(
                     start <= op.device_ptr
                     and op.device_ptr + op.size_bytes <= start + size
@@ -290,29 +233,12 @@ class NixlOffloadingWorker(FSOffloadingWorker):
             "FILE",
             [self._plugin],
         )
-        if self._gds_batch_limit:
-            job.remaining_ops = self._split_gds_ops(job.ops)
-            ops = list(islice(job.remaining_ops, self._gds_batch_limit))
-        else:
-            ops = job.ops
-        return self._post_transfer(agent, job, ops)
-
-    def _split_gds_ops(self, ops: list[FileOp]) -> Iterator[FileOp]:
-        for op in ops:
-            for offset in range(0, op.size_bytes, self._gds_request_size):
-                yield FileOp(
-                    op.device_ptr + offset,
-                    min(self._gds_request_size, op.size_bytes - offset),
-                    op.file_offset + offset,
-                )
-
-    def _post_transfer(self, agent, job: _Job, ops: list[FileOp]) -> str:
         gpu = agent.get_xfer_descs(
-            [(op.device_ptr, op.size_bytes, self._device.index) for op in ops],
+            [(op.device_ptr, op.size_bytes, self._device.index) for op in job.ops],
             "VRAM",
         )
         file = agent.get_xfer_descs(
-            [(op.file_offset, op.size_bytes, job.file_id) for op in ops], "FILE"
+            [(op.file_offset, op.size_bytes, file_id) for op in job.ops], "FILE"
         )
         job.handle = agent.initialize_xfer(
             "WRITE" if job.store else "READ",
@@ -323,18 +249,7 @@ class NixlOffloadingWorker(FSOffloadingWorker):
         )
         return agent.transfer(job.handle)
 
-    def _advance_job(self, agent, job: _Job, state: str) -> bool:
-        while state == "DONE" and job.remaining_ops is not None:
-            ops = list(islice(job.remaining_ops, self._gds_batch_limit))
-            if not ops:
-                break
-            try:
-                agent.release_xfer_handle(job.handle)
-            except Exception as exc:
-                self._retain_job(job, exc)
-                return True
-            job.handle = None
-            state = self._post_transfer(agent, job, ops)
+    def _finish_if_ready(self, agent, job: _Job, state: str) -> bool:
         if state == "PROC":
             return False
         error = (
@@ -419,8 +334,6 @@ class NixlOffloadingWorker(FSOffloadingWorker):
             )
             if self._plugin not in agent.get_plugin_list():
                 raise RuntimeError(f"NIXL plugin {self._plugin!r} is unavailable")
-            if self._plugin in ("GDS", "GDS_MT"):
-                self._disable_cufile_compat_mode()
             agent.create_backend(self._plugin, params)
             mem_types = set(agent.get_backend_mem_types(self._plugin))
             if not {"VRAM_SEG", "FILE_SEG"}.issubset(mem_types):
@@ -437,7 +350,7 @@ class NixlOffloadingWorker(FSOffloadingWorker):
                 for active_job in active[:]:
                     try:
                         state = agent.check_xfer_state(active_job.handle)
-                        if not self._advance_job(agent, active_job, state):
+                        if not self._finish_if_ready(agent, active_job, state):
                             continue
                     except Exception as exc:
                         self._finish_job(agent, active_job, exc)
@@ -447,7 +360,7 @@ class NixlOffloadingWorker(FSOffloadingWorker):
                         break
                     job = (
                         self._pending.popleft()
-                        if self._pending and len(active) < self._max_active_files
+                        if self._pending and len(active) < _MAX_ACTIVE_FILES
                         else None
                     )
                     current_job = job
@@ -463,15 +376,13 @@ class NixlOffloadingWorker(FSOffloadingWorker):
                             self._condition.wait(timeout=0.001)
                         continue
                     used_ids = {item.file_id for item in active + self._retained}
-                    if len(used_ids) >= self._max_active_files:
+                    if len(used_ids) >= _MAX_ACTIVE_FILES:
                         raise RuntimeError("NIXL file registration capacity exhausted")
                     file_id = next(
-                        i
-                        for i in range(1, self._max_active_files + 1)
-                        if i not in used_ids
+                        i for i in range(1, _MAX_ACTIVE_FILES + 1) if i not in used_ids
                     )
                     state = self._start_job(agent, job, file_id)
-                    if not self._advance_job(agent, job, state):
+                    if not self._finish_if_ready(agent, job, state):
                         active.append(job)
                 except Exception as exc:
                     self._finish_job(agent, job, exc)

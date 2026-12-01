@@ -148,17 +148,9 @@ The default plugin is `GDS_MT`.
 `nixl_plugin_params` is a string-to-string map passed to the plugin. It defaults
 to an empty map. The worker registers files using
 [NIXL path mode](https://github.com/ai-dynamo/nixl/blob/main/src/utils/file/README.md#path-mode-file-registration)
-and runs a byte-checked round trip on `root_dir` at startup. KV addresses,
-page sizes, and strides must be 4 KiB-aligned, with equal page sizes within
-each KV group. Cache files share the existing filesystem layout with the
-`gds` worker.
-
-The `GDS` and `GDS_MT` plugins require libcufile 1.14 or newer and a
-GDS-capable filesystem. vLLM disables cuFile compatibility mode for both
-plugins. For ext4, mount with the explicit `data=ordered` option required by
-GDS. If cuFile reports that a batch entry exceeds its size limit, set
-`max_request_size` in `nixl_plugin_params` to a 4 KiB-aligned value in bytes
-within that limit.
+and runs a byte-checked round trip on `root_dir` at startup. The selected
+NIXL plugin determines its own library, filesystem, and transfer requirements.
+Cache files share the existing filesystem layout with the `gds` worker.
 
 ## `kv_connector_extra_config` Reference
 
