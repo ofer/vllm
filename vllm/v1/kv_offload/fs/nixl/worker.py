@@ -7,6 +7,7 @@ import os
 import threading
 import uuid
 from collections import deque
+from collections.abc import Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass
 from itertools import count
@@ -25,14 +26,19 @@ logger = init_logger(__name__)
 
 
 @dataclass
-class _Job:
+class _FileTransfer:
     path: str
     ops: list[FileOp]
-    store: bool
-    event: torch.Event
     future: Future
     temp_path: str | None = None
     registration: Any = None
+
+
+@dataclass(eq=False)
+class _Batch:
+    files: list[_FileTransfer]
+    store: bool
+    event: torch.Event
     handle: Any = None
 
 
@@ -92,8 +98,9 @@ class NixlOffloadingWorker(FSOffloadingWorker):
                 "NIXL filesystem transfer exceeds 4096 operations per file"
             )
         self._condition = threading.Condition()
-        self._pending: deque[_Job] = deque()
-        self._retained: list[_Job] = []
+        self._pending: deque[_Batch] = deque()
+        self._retained_files: list[_FileTransfer] = []
+        self._retained_handles: list[Any] = []
         self._retained_agent: Any = None
         self._stopping = False
         self._started: Future = Future()
@@ -182,17 +189,18 @@ class NixlOffloadingWorker(FSOffloadingWorker):
                 os.unlink(path)
 
     def submit_io(self, file_ops, is_store, ready_event) -> list[IOCompletion]:
-        jobs = [
-            _Job(path, ops, is_store, ready_event, Future()) for path, ops in file_ops
-        ]
+        files = [_FileTransfer(path, ops, Future()) for path, ops in file_ops]
         with self._condition:
             if self._stopping:
                 raise RuntimeError("NIXL filesystem worker is shutting down")
-            self._pending.extend(jobs)
-            self._condition.notify()
-        return [job.future for job in jobs]
+            if files:
+                self._pending.append(_Batch(files, is_store, ready_event))
+                self._condition.notify()
+        return [file.future for file in files]
 
-    def _start_job(self, agent, job: _Job, file_id: int) -> str:
+    def _register_file(
+        self, agent, job: _FileTransfer, file_id: int, store: bool
+    ) -> bool:
         if not job.ops or len(job.ops) > _MAX_FILE_OPS:
             raise ValueError("Invalid number of operations in filesystem transfer")
         for op in job.ops:
@@ -206,9 +214,9 @@ class NixlOffloadingWorker(FSOffloadingWorker):
                 )
             ):
                 raise ValueError("Filesystem transfer is outside registered KV storage")
-        if job.store:
+        if store:
             if os.path.exists(job.path):
-                return "DONE"
+                return False
             os.makedirs(os.path.dirname(job.path), exist_ok=True)
             temp_path = f"{job.path}_{uuid.uuid4().hex}.tmp"
             fd = os.open(temp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
@@ -231,35 +239,53 @@ class NixlOffloadingWorker(FSOffloadingWorker):
             "FILE",
             [self._plugin],
         )
-        gpu = agent.get_xfer_descs(
-            [(op.device_ptr, op.size_bytes, self._device.index) for op in job.ops],
-            "VRAM",
-        )
-        file = agent.get_xfer_descs(
-            [(op.file_offset, op.size_bytes, file_id) for op in job.ops], "FILE"
-        )
-        job.handle = agent.initialize_xfer(
-            "WRITE" if job.store else "READ",
-            gpu,
-            file,
+        return True
+
+    def _start_batch(self, agent, batch: _Batch, file_ids: Iterator[int]) -> str:
+        gpu_entries: list[tuple[int, int, int | None]] = []
+        file_entries: list[tuple[int, int, int]] = []
+        for job in batch.files:
+            if not job.future.set_running_or_notify_cancel():
+                continue
+            file_id = next(file_ids)
+            try:
+                registered = self._register_file(agent, job, file_id, batch.store)
+            except Exception as exc:
+                self._finish_file(agent, job, exc)
+                continue
+            if not registered:
+                self._finish_file(agent, job, None)
+                continue
+            gpu_entries.extend(
+                (op.device_ptr, op.size_bytes, self._device.index) for op in job.ops
+            )
+            file_entries.extend(
+                (op.file_offset, op.size_bytes, file_id) for op in job.ops
+            )
+        if not gpu_entries:
+            return "DONE"
+        batch.handle = agent.initialize_xfer(
+            "WRITE" if batch.store else "READ",
+            agent.get_xfer_descs(gpu_entries, "VRAM"),
+            agent.get_xfer_descs(file_entries, "FILE"),
             agent.name,
             backends=[self._plugin],
         )
-        return agent.transfer(job.handle)
+        return agent.transfer(batch.handle)
 
-    def _finish_if_ready(self, agent, job: _Job, state: str) -> bool:
+    def _finish_if_ready(self, agent, batch: _Batch, state: str) -> bool:
         if state == "PROC":
             return False
         error = (
             None if state == "DONE" else RuntimeError(f"NIXL transfer failed: {state}")
         )
-        self._finish_job(agent, job, error, terminal=True)
+        self._finish_batch(agent, batch, error, terminal=True)
         return True
 
-    def _retain_job(self, job: _Job, error: Exception) -> None:
+    def _retain_file(self, job: _FileTransfer, error: Exception) -> None:
         with self._condition:
             self._stopping = True
-        self._retained.append(job)
+        self._retained_files.append(job)
         if job.temp_path is not None:
             try:
                 os.unlink(job.temp_path)
@@ -272,12 +298,13 @@ class NixlOffloadingWorker(FSOffloadingWorker):
                 )
         job.future.set_exception(RuntimeError(str(error)))
 
-    def _finish_job(
-        self, agent, job: _Job, error: Exception | None, *, terminal: bool = False
+    def _finish_batch(
+        self, agent, batch: _Batch, error: Exception | None, *, terminal: bool = False
     ) -> None:
-        if job.handle is not None:
+        if batch.handle is not None:
             try:
-                agent.release_xfer_handle(job.handle)
+                agent.release_xfer_handle(batch.handle)
+                batch.handle = None
             except Exception as exc:
                 # An unsuccessful release cannot establish that DMA stopped.
                 # Keep the worker, request, registrations and buffers alive.
@@ -285,15 +312,24 @@ class NixlOffloadingWorker(FSOffloadingWorker):
                     self._stopping = True
                 logger.exception("NIXL transfer release failed; retaining resources")
                 if terminal:
-                    self._retain_job(job, error or exc)
+                    self._retained_handles.append(batch.handle)
+                    for job in batch.files:
+                        if not job.future.done():
+                            self._retain_file(job, error or exc)
                     return
                 threading.Event().wait()
+        for job in batch.files:
+            if not job.future.done():
+                self._finish_file(agent, job, error)
+
+    def _finish_file(self, agent, job: _FileTransfer, error: Exception | None) -> None:
         if job.registration is not None:
             try:
                 agent.deregister_memory(job.registration, [self._plugin])
+                job.registration = None
             except Exception as exc:
                 logger.exception("NIXL file deregistration failed; retaining resources")
-                self._retain_job(job, error or exc)
+                self._retain_file(job, error or exc)
                 return
         try:
             if error is None and job.temp_path is not None:
@@ -318,10 +354,10 @@ class NixlOffloadingWorker(FSOffloadingWorker):
             job.future.set_exception(RuntimeError(str(error)))
 
     def _run(self, agent_cls, config_cls, params) -> None:
-        active: list[_Job] = []
+        active: list[_Batch] = []
         vram_registration = None
         agent = None
-        current_job = None
+        current_batch = None
         try:
             current_platform.set_device(self._device)
             agent = agent_cls(
@@ -345,57 +381,54 @@ class NixlOffloadingWorker(FSOffloadingWorker):
             file_ids = count(1)
             self._started.set_result(None)
             while True:
-                for active_job in active[:]:
+                for active_batch in active[:]:
                     try:
-                        state = agent.check_xfer_state(active_job.handle)
-                        if not self._finish_if_ready(agent, active_job, state):
+                        state = agent.check_xfer_state(active_batch.handle)
+                        if not self._finish_if_ready(agent, active_batch, state):
                             continue
                     except Exception as exc:
-                        self._finish_job(agent, active_job, exc)
-                    active.remove(active_job)
+                        self._finish_batch(agent, active_batch, exc)
+                    active.remove(active_batch)
                 with self._condition:
                     if self._stopping and not self._pending and not active:
                         break
-                    job = self._pending.popleft() if self._pending else None
-                    current_job = job
-                    if job is None:
+                    batch = self._pending.popleft() if self._pending else None
+                    current_batch = batch
+                    if batch is None:
                         self._condition.wait(timeout=0.001 if active else None)
-                if job is None:
+                if batch is None:
                     continue
                 try:
-                    if not job.event.query():
+                    if not batch.event.query():
                         with self._condition:
-                            self._pending.append(job)
-                            current_job = None
+                            self._pending.append(batch)
+                            current_batch = None
                             self._condition.wait(timeout=0.001)
                         continue
-                    state = self._start_job(agent, job, next(file_ids))
-                    if not self._finish_if_ready(agent, job, state):
-                        active.append(job)
+                    state = self._start_batch(agent, batch, file_ids)
+                    if not self._finish_if_ready(agent, batch, state):
+                        active.append(batch)
                 except Exception as exc:
-                    self._finish_job(agent, job, exc)
-                current_job = None
+                    self._finish_batch(agent, batch, exc)
+                current_batch = None
         except BaseException as exc:
             if not self._started.done():
                 self._started.set_exception(RuntimeError(str(exc)))
             else:
-                if (
-                    current_job is not None
-                    and current_job not in active
-                    and not current_job.future.done()
-                ):
-                    self._finish_job(agent, current_job, RuntimeError(str(exc)))
-                for job in active:
-                    if not job.future.done():
-                        self._finish_job(agent, job, RuntimeError(str(exc)))
+                error = RuntimeError(str(exc))
+                if current_batch is not None and current_batch not in active:
+                    self._finish_batch(agent, current_batch, error)
+                for batch in active:
+                    self._finish_batch(agent, batch, error)
                 with self._condition:
                     while self._pending:
-                        self._pending.popleft().future.set_exception(
-                            RuntimeError(str(exc))
-                        )
+                        batch = self._pending.popleft()
+                        for job in batch.files:
+                            if job.future.set_running_or_notify_cancel():
+                                job.future.set_exception(RuntimeError(str(exc)))
                     self._stopping = True
         finally:
-            if self._retained:
+            if self._retained_files or self._retained_handles:
                 self._retained_agent = (agent, vram_registration)
             elif agent is not None and vram_registration is not None:
                 agent.deregister_memory(vram_registration, [self._plugin])

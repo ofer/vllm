@@ -150,7 +150,8 @@ to an empty map. The worker registers files using
 [NIXL path mode](https://github.com/ai-dynamo/nixl/blob/main/src/utils/file/README.md#path-mode-file-registration)
 and runs a byte-checked round trip on `root_dir` at startup. The selected
 NIXL plugin determines its own library, filesystem, and transfer requirements.
-Cache files share the existing filesystem layout with the `gds` worker.
+The worker groups files from each load or store submission into one NIXL
+transfer. Cache files share the existing filesystem layout with the `gds` worker.
 
 ## `kv_connector_extra_config` Reference
 

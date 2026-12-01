@@ -92,7 +92,9 @@ class FakeAgent:
         self.calls.append(("transfer", operation, gpu, files))
         if self.fail_transfer:
             return "ERR"
-        for (ptr, size, _), (offset, file_size, file_id) in zip(gpu, files):
+        for (ptr, size, _), (offset, file_size, file_id) in zip(
+            gpu, files, strict=True
+        ):
             assert size == file_size
             with open(self.files[file_id], "r+b") as f:
                 f.seek(offset)
@@ -272,15 +274,18 @@ def test_truncated_load_does_not_prevent_another_file_from_completing(setup, tmp
     worker = make()
     bad = tmp_path / "bad"
     bad.write_bytes(b"short")
-    good = str(tmp_path / "good")
-    tensor[0].fill_(42)
-    op = FileOp(tensor[0].data_ptr(), 4096, 0)
-    failed = worker.submit_io([(str(bad), [op])], False, FakeEvent())[0]
-    succeeded = worker.submit_io([(good, [op])], True, FakeEvent())[0]
+    good = tmp_path / "good"
+    good.write_bytes(bytes([42]) * 4096)
+    bad_op = FileOp(tensor[0].data_ptr(), 4096, 0)
+    good_op = FileOp(tensor[1].data_ptr(), 4096, 0)
+    failed, succeeded = worker.submit_io(
+        [(str(bad), [bad_op]), (str(good), [good_op])], False, FakeEvent()
+    )
     with pytest.raises(RuntimeError, match="truncated"):
         failed.result(timeout=5)
     succeeded.result(timeout=5)
-    assert (tmp_path / "good").read_bytes() == bytes([42]) * 4096
+    assert torch.all(tensor[0] == 0)
+    assert torch.all(tensor[1] == 42)
     worker.shutdown()
 
 
@@ -288,6 +293,7 @@ def test_concurrent_files_remain_registered_until_shutdown_drains(setup, tmp_pat
     make, tensor = setup
     worker = make()
     agent = FakeAgent.instances[-1]
+    agent.calls.clear()
     gate = agent.gate = threading.Event()
     op = FileOp(tensor[0].data_ptr(), 4096, 0)
     paths = [str(tmp_path / f"cache-{i}") for i in range(33)]
@@ -300,6 +306,7 @@ def test_concurrent_files_remain_registered_until_shutdown_drains(setup, tmp_pat
         deadline.wait(0.005)
     assert len(agent.files) == len(paths)
     assert not any(c.done() for c in completions)
+    assert not any(os.path.exists(path) for path in paths)
     stopped = threading.Event()
 
     def shutdown():
@@ -313,6 +320,9 @@ def test_concurrent_files_remain_registered_until_shutdown_drains(setup, tmp_pat
     assert stopped.wait(5)
     thread.join()
     assert all(c.done() for c in completions)
+    [transfer] = [call for call in agent.calls if call[0] == "transfer"]
+    assert len({file_id for _, _, file_id in transfer[3]}) == len(paths)
+    assert agent.calls.count(("release",)) == 1
     assert not agent.files
     assert all(os.path.exists(p) for p in paths)
 
@@ -322,12 +332,15 @@ def test_failed_write_removes_temp_and_does_not_publish(setup, tmp_path):
     worker = make()
     agent = FakeAgent.instances[-1]
     agent.fail_transfer = True
-    path = tmp_path / "failed"
+    paths = [tmp_path / "first", tmp_path / "second"]
     op = FileOp(tensor[0].data_ptr(), 4096, 0)
-    completion = worker.submit_io([(str(path), [op])], True, FakeEvent())[0]
-    with pytest.raises(RuntimeError, match="transfer failed"):
-        completion.result(timeout=5)
-    assert not path.exists()
+    completions = worker.submit_io(
+        [(str(path), [op]) for path in paths], True, FakeEvent()
+    )
+    for completion in completions:
+        with pytest.raises(RuntimeError, match="transfer failed"):
+            completion.result(timeout=5)
+    assert not any(path.exists() for path in paths)
     assert not list(tmp_path.glob("*.tmp"))
     assert not agent.files
     worker.shutdown()
@@ -341,19 +354,25 @@ def test_terminal_release_failure_preserves_resources_and_drains_other_jobs(
     agent = FakeAgent.instances[-1]
     agent.fail_release = True
     op = FileOp(tensor[0].data_ptr(), 4096, 0)
-    first, second = worker.submit_io(
-        [(str(tmp_path / "first"), [op]), (str(tmp_path / "second"), [op])],
-        True,
-        FakeEvent(),
+    first_event = FakeEvent(False)
+    second_event = FakeEvent(False)
+    failed_paths = [tmp_path / "first", tmp_path / "second"]
+    good_path = tmp_path / "other_batch"
+    failed = worker.submit_io(
+        [(str(path), [op]) for path in failed_paths], True, first_event
     )
-    with pytest.raises(RuntimeError, match="release failed"):
-        first.result(timeout=5)
-    second.result(timeout=5)
+    [succeeded] = worker.submit_io([(str(good_path), [op])], True, second_event)
+    first_event.ready.set()
+    for completion in failed:
+        with pytest.raises(RuntimeError, match="release failed"):
+            completion.result(timeout=5)
+    second_event.ready.set()
+    succeeded.result(timeout=5)
     worker.shutdown()
-    assert not (tmp_path / "first").exists()
+    assert not any(path.exists() for path in failed_paths)
     assert not list(tmp_path.glob("*.tmp"))
-    assert (tmp_path / "second").exists()
-    assert len(agent.files) == 1
+    assert good_path.exists()
+    assert len(agent.files) == len(failed_paths)
 
 
 def test_existing_store_is_not_overwritten(setup, tmp_path):
@@ -367,26 +386,44 @@ def test_existing_store_is_not_overwritten(setup, tmp_path):
     worker.shutdown()
 
 
-def test_store_and_load_completions_use_shared_worker_interface(setup):
+def test_store_and_load_batch_files_through_shared_worker_interface(setup):
     make, tensor = setup
     worker = make()
-    tensor[0].fill_(87)
+    agent = FakeAgent.instances[-1]
+    agent.calls.clear()
+    for i in range(3):
+        tensor[i].fill_(87 + i)
     ptrs = DevicePointers(
-        ptrs=np.array([tensor[0].data_ptr()], dtype=np.uint64),
-        sizes=np.array([4096], dtype=np.uint64),
-        group_block_counts=(1,),
+        ptrs=np.array([tensor[i].data_ptr() for i in range(3)], dtype=np.uint64),
+        sizes=np.full(3, 4096, dtype=np.uint64),
+        group_block_counts=(3,),
         group_data_ref_counts=(1,),
         block_indices=(0,),
     )
-    spec = FSLoadStoreSpec([make_offload_key(b"block-hash", 0)])
+    spec = FSLoadStoreSpec(
+        [make_offload_key(b"first-key", 0), make_offload_key(b"second-key", 0)]
+    )
     assert worker.submit_store(1, ptrs, spec)
     worker.wait({1})
     finished = worker.get_finished()
     assert len(finished) == 1 and finished[0].job_id == 1 and finished[0].success
-    tensor[0].zero_()
+    tensor[:3].zero_()
     assert worker.submit_load(2, spec, ptrs)
     worker.wait({2})
     finished = worker.get_finished()
     assert len(finished) == 1 and finished[0].job_id == 2 and finished[0].success
-    assert torch.all(tensor[0] == 87)
+    for i in range(3):
+        assert torch.all(tensor[i] == 87 + i)
+
+    store, load = [call for call in agent.calls if call[0] == "transfer"]
+    assert store[1] == "WRITE"
+    assert load[1] == "READ"
+    for transfer in (store, load):
+        first, second, third = transfer[3]
+        assert [entry[:2] for entry in transfer[3]] == [
+            (0, 4096),
+            (4096, 4096),
+            (0, 4096),
+        ]
+        assert first[2] == second[2] != third[2]
     worker.shutdown()
