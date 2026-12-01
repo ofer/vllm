@@ -131,10 +131,9 @@ vllm serve <model> \
 Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model and parallel configuration are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
 
 The direct filesystem worker also supports the experimental `nixl` backend on
-NVIDIA CUDA systems with NIXL 1.3.0 or newer, libcufile 1.14 or newer, and a
-GDS-capable filesystem. It currently supports the NIXL `GDS_MT` plugin. Install
-a CUDA-compatible NIXL build with the selected plugin and configure it with,
-for example:
+NVIDIA CUDA systems with NIXL 1.3.0 or newer. Install a CUDA-compatible NIXL
+build with a storage plugin that supports both `FILE_SEG` and `VRAM_SEG`.
+The default plugin is `GDS_MT`.
 
 ```json
 {
@@ -147,13 +146,19 @@ for example:
 ```
 
 `nixl_plugin_params` is a string-to-string map passed to the plugin. It defaults
-to an empty map. The plugin must support both GPU and file memory. The backend
-requires 4 KiB-aligned KV addresses, page sizes, and strides, and equal page
-sizes within each KV group. Unsupported layouts fail at startup. The worker
-runs a byte-checked round trip on `root_dir` at startup with cuFile compatibility
-mode disabled. For ext4, mount with the explicit `data=ordered` option required
-by GDS. Qualify the mount for direct GPU I/O before using it. Cache files share
-the existing filesystem layout with the `gds` worker.
+to an empty map. The worker registers files using
+[NIXL path mode](https://github.com/ai-dynamo/nixl/blob/main/src/utils/file/README.md#path-mode-file-registration)
+and runs a byte-checked round trip on `root_dir` at startup. KV addresses,
+page sizes, and strides must be 4 KiB-aligned, with equal page sizes within
+each KV group. Cache files share the existing filesystem layout with the
+`gds` worker.
+
+The `GDS` and `GDS_MT` plugins require libcufile 1.14 or newer and a
+GDS-capable filesystem. vLLM disables cuFile compatibility mode for both
+plugins. For ext4, mount with the explicit `data=ordered` option required by
+GDS. If cuFile reports that a batch entry exceeds its size limit, set
+`max_request_size` in `nixl_plugin_params` to a 4 KiB-aligned value in bytes
+within that limit.
 
 ## `kv_connector_extra_config` Reference
 

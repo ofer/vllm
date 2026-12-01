@@ -68,7 +68,9 @@ class FakeAgent:
             if self.fail_file_registration:
                 raise RuntimeError("file registration failed")
             _, _, file_id, meta = entries[0]
-            path = meta.split(":", 1)[1]
+            mode, path = meta.split(":", 1)
+            assert mode in ("rw,direct", "ro,direct")
+            assert os.path.isabs(path)
             self.files[file_id] = path
         return kind, entries
 
@@ -194,10 +196,62 @@ def test_missing_plugin_fails_at_startup(setup):
         make()
 
 
-def test_other_plugin_is_rejected(setup):
+def test_other_storage_plugin_uses_path_mode(setup, monkeypatch, tmp_path):
     make, _ = setup
-    with pytest.raises(ValueError, match="Only the NIXL GDS_MT"):
-        make(nixl_plugin="GDS")
+    FakeAgent.plugins.append("CUSTOM_STORAGE")
+
+    def unexpected_cufile_call(*args):
+        pytest.fail("A non-GDS backend should not initialize cuFile")
+
+    monkeypatch.setattr(
+        cufile_bindings, "cuFileSetParameterBool", unexpected_cufile_call
+    )
+    params = {"custom_parameter": "enabled"}
+    worker = make(nixl_plugin="CUSTOM_STORAGE", nixl_plugin_params=params)
+    try:
+        agent = FakeAgent.instances[-1]
+        assert ("backend", "CUSTOM_STORAGE", params) in agent.calls
+        paths = [
+            call[2][0][3] for call in agent.calls if call[:2] == ("register", "FILE")
+        ]
+        assert len(paths) == 2
+        assert paths[0].startswith(f"rw,direct:{tmp_path}/")
+        assert paths[0].endswith(".tmp")
+        assert paths[1].startswith(f"ro,direct:{tmp_path}/")
+        assert not agent.files
+    finally:
+        worker.shutdown()
+
+
+def test_gds_splits_transfers_into_single_native_batches(setup, tmp_path):
+    make, tensor = setup
+    FakeAgent.plugins.append("GDS")
+    worker = make(
+        nixl_plugin="GDS",
+        nixl_plugin_params={
+            "batch_pool_size": "1",
+            "batch_limit": "1",
+            "max_request_size": "4096",
+        },
+    )
+    try:
+        agent = FakeAgent.instances[-1]
+        agent.calls.clear()
+        agent.gate = threading.Event()
+        agent.gate.set()
+        tensor[0].fill_(19)
+        tensor[1].fill_(27)
+        path = tmp_path / "cache"
+        op = FileOp(tensor[0].data_ptr(), 8192, 4096)
+        worker.submit_io([(str(path), [op])], True, FakeEvent())[0].result(timeout=5)
+
+        transfers = [call for call in agent.calls if call[0] == "transfer"]
+        assert [call[3] for call in transfers] == [[(4096, 4096, 1)], [(8192, 4096, 1)]]
+        assert sum(call[0] == "release" for call in agent.calls) == 2
+        assert path.read_bytes()[4096:] == bytes([19]) * 4096 + bytes([27]) * 4096
+        assert not agent.files
+    finally:
+        worker.shutdown()
 
 
 def test_missing_bindings_fail_at_startup(setup, monkeypatch):
