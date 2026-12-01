@@ -203,17 +203,11 @@ class NixlOffloadingWorker(FSOffloadingWorker):
     ) -> bool:
         if not job.ops or len(job.ops) > _MAX_FILE_OPS:
             raise ValueError("Invalid number of operations in filesystem transfer")
+        file_size = 0
         for op in job.ops:
-            if (
-                op.size_bytes <= 0
-                or op.file_offset < 0
-                or not any(
-                    start <= op.device_ptr
-                    and op.device_ptr + op.size_bytes <= start + size
-                    for start, size, _, _ in self._ranges
-                )
-            ):
-                raise ValueError("Filesystem transfer is outside registered KV storage")
+            if op.size_bytes <= 0 or op.file_offset < 0:
+                raise ValueError("Invalid size or file offset in filesystem transfer")
+            file_size = max(file_size, op.file_offset + op.size_bytes)
         if store:
             if os.path.exists(job.path):
                 return False
@@ -227,11 +221,8 @@ class NixlOffloadingWorker(FSOffloadingWorker):
         else:
             path = job.path
             mode = "ro,direct"
-            if os.stat(path).st_size < max(
-                op.file_offset + op.size_bytes for op in job.ops
-            ):
+            if os.stat(path).st_size < file_size:
                 raise RuntimeError("NIXL filesystem load: truncated file")
-        file_size = max(op.file_offset + op.size_bytes for op in job.ops)
         # FILE path-mode metadata tells NIXL to open and own the descriptor.
         # file_id identifies the registration and every transfer range in it.
         job.registration = agent.register_memory(
