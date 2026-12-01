@@ -9,6 +9,7 @@ import uuid
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
+from itertools import count
 from typing import Any
 
 import torch
@@ -19,7 +20,6 @@ from vllm.v1.kv_offload.base import CanonicalKVCaches, IOCompletion
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.worker import FileOp, FSOffloadingWorker
 
-_MAX_ACTIVE_FILES = 32
 _MAX_FILE_OPS = 4096
 logger = init_logger(__name__)
 
@@ -31,7 +31,6 @@ class _Job:
     store: bool
     event: torch.Event
     future: Future
-    file_id: int = 0
     temp_path: str | None = None
     registration: Any = None
     handle: Any = None
@@ -224,7 +223,6 @@ class NixlOffloadingWorker(FSOffloadingWorker):
                 op.file_offset + op.size_bytes for op in job.ops
             ):
                 raise RuntimeError("NIXL filesystem load: truncated file")
-        job.file_id = file_id
         file_size = max(op.file_offset + op.size_bytes for op in job.ops)
         # FILE path-mode metadata tells NIXL to open and own the descriptor.
         # file_id identifies the registration and every transfer range in it.
@@ -345,6 +343,7 @@ class NixlOffloadingWorker(FSOffloadingWorker):
                 registrations.append(
                     agent.register_memory([entry], "VRAM", [self._plugin])
                 )
+            file_ids = count(1)
             self._started.set_result(None)
             while True:
                 for active_job in active[:]:
@@ -358,11 +357,7 @@ class NixlOffloadingWorker(FSOffloadingWorker):
                 with self._condition:
                     if self._stopping and not self._pending and not active:
                         break
-                    job = (
-                        self._pending.popleft()
-                        if self._pending and len(active) < _MAX_ACTIVE_FILES
-                        else None
-                    )
+                    job = self._pending.popleft() if self._pending else None
                     current_job = job
                     if job is None:
                         self._condition.wait(timeout=0.001 if active else None)
@@ -375,13 +370,7 @@ class NixlOffloadingWorker(FSOffloadingWorker):
                             current_job = None
                             self._condition.wait(timeout=0.001)
                         continue
-                    used_ids = {item.file_id for item in active + self._retained}
-                    if len(used_ids) >= _MAX_ACTIVE_FILES:
-                        raise RuntimeError("NIXL file registration capacity exhausted")
-                    file_id = next(
-                        i for i in range(1, _MAX_ACTIVE_FILES + 1) if i not in used_ids
-                    )
-                    state = self._start_job(agent, job, file_id)
+                    state = self._start_job(agent, job, next(file_ids))
                     if not self._finish_if_ready(agent, job, state):
                         active.append(job)
                 except Exception as exc:

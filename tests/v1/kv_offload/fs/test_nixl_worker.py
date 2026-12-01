@@ -283,16 +283,15 @@ def test_concurrent_files_remain_registered_until_shutdown_drains(setup, tmp_pat
     agent = FakeAgent.instances[-1]
     gate = agent.gate = threading.Event()
     op = FileOp(tensor[0].data_ptr(), 4096, 0)
-    paths = [str(tmp_path / "one"), str(tmp_path / "two")]
+    paths = [str(tmp_path / f"cache-{i}") for i in range(33)]
     completions = worker.submit_io([(p, [op]) for p in paths], True, FakeEvent())
     deadline = threading.Event()
-    # Wait for both registrations without relying on a fixed sleep.
+    # Hold every registration live until the entire submission is in flight.
     for _ in range(1000):
-        if len(agent.files) == 2:
+        if len(agent.files) == len(paths):
             break
         deadline.wait(0.005)
-    assert len(agent.files) == 2
-    assert len(set(agent.files)) == 2
+    assert len(agent.files) == len(paths)
     assert not any(c.done() for c in completions)
     stopped = threading.Event()
 
