@@ -135,14 +135,20 @@ NVIDIA CUDA systems with NIXL 1.3.0 or newer. Install a CUDA-compatible NIXL
 build with a storage plugin that supports both `FILE_SEG` and `VRAM_SEG`.
 The default plugin is `GDS_MT`.
 
-```json
-{
-  "spec_name": "FSOffloadingSpec",
-  "fs_backend": "nixl",
-  "root_dir": "/mnt/nvme/kv_cache",
-  "nixl_plugin": "GDS_MT",
-  "nixl_plugin_params": {"thread_count": "32"}
-}
+```bash
+vllm serve Qwen/Qwen3-0.6B --block-size 16 \
+  --kv-transfer-config '{
+    "kv_connector": "OffloadingConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "spec_name": "FSOffloadingSpec",
+      "fs_backend": "nixl",
+      "root_dir": "/mnt/nvme/kv_cache",
+      "blocks_per_chunk": 4,
+      "nixl_plugin": "GDS_MT",
+      "nixl_plugin_params": {"thread_count": "32"}
+    }
+  }'
 ```
 
 `nixl_plugin_params` is a string-to-string map passed to the plugin. It defaults
@@ -150,6 +156,9 @@ to an empty map. The worker registers files using
 [NIXL path mode](https://github.com/ai-dynamo/nixl/blob/main/src/utils/file/README.md#path-mode-file-registration)
 and runs a byte-checked round trip on `root_dir` at startup. The selected
 NIXL plugin determines its own library, filesystem, and transfer requirements.
+For direct GPU I/O, configure the selected plugin and mount for the direct path.
+For example, an ext4 mount used with GPUDirect Storage requires the explicit
+`data=ordered` mount option.
 The worker groups files from each load or store submission into one NIXL
 transfer. Cache files share the existing filesystem layout with the `gds` worker.
 
