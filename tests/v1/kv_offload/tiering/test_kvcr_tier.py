@@ -192,6 +192,9 @@ def _make_tier(
     secondary_g2_slots: int = 0,
     kvcr_service_socket_path: str | None = None,
     compatibility_digest: str | None = None,
+    guard_ssd_mode: str | None = None,
+    guard_ssd_assignments: list[dict[str, Any]] | None = None,
+    guard_ssd_disk_paths: list[list[str]] | None = None,
     enable_kv_cache_events: bool = False,
     self_describing_kv_events: bool = False,
     policy: str | None = None,
@@ -230,6 +233,9 @@ def _make_tier(
         "secondary_g2_slots": secondary_g2_slots,
         "kvcr_service_socket_path": kvcr_service_socket_path,
         "compatibility_digest": compatibility_digest,
+        "guard_ssd_mode": guard_ssd_mode,
+        "guard_ssd_assignments": guard_ssd_assignments,
+        "guard_ssd_disk_paths": guard_ssd_disk_paths,
         "policy": policy,
         "g3": g3,
         "nixlmosaic_g3": nixlmosaic_g3,
@@ -333,6 +339,75 @@ def test_kvcr_tier_configures_service_for_local_dp_rank(monkeypatch):
     assert (region.size, region.stride or region.size, region.count) == (16, 16, 4)
     assert (region.label, region.mem_type, region.device_Id) == ("", "DRAM", 0)
     assert kvcr.backend_configs.local_dram is None
+
+
+def test_kvcr_guard_ssd_assignments_follow_local_rank(monkeypatch):
+    import msgspec
+    from kvcr.guard_ssd import SSDAssignment, SSDDevice
+
+    digest = bytes(range(32))
+    devices = [
+        SSDDevice(
+            bytes([rank + 1]) * 32,
+            bytes([rank + 1]) * 16,
+            65536,
+            4096,
+            4096,
+            32,
+            8,
+            8192,
+            4096,
+        )
+        for rank in range(2)
+    ]
+    assignments = [
+        SSDAssignment(f"pool_{rank}".encode(), b"test.hex-v1", digest, (device,))
+        for rank, device in enumerate(devices)
+    ]
+    encoded = [msgspec.to_builtins(assignment) for assignment in assignments]
+    for rank in range(2):
+        kvcr = RecordingKVCR()
+        _make_tier(
+            monkeypatch,
+            kvcr,
+            kvcr_service_socket_path="/tmp/kvcr.sock",
+            compatibility_digest=digest.hex(),
+            guard_ssd_mode="shared",
+            guard_ssd_assignments=encoded,
+            control_ports=[7001, 7002],
+            guard_ssd_disk_paths=[["/tmp/rank0.v2"], ["/tmp/rank1.v2"]],
+            data_parallel_rank_local=rank,
+            nixlmosaic_g3={"namespace": "test.hex-v1", "agent_config": {"disks": [{}]}},
+        )
+        assert kvcr.guard_config is not None
+        assert kvcr.guard_config.ssd_mode == "shared"
+        assert kvcr.guard_config.ssd_assignment == assignments[rank]
+        assert kvcr.backend_configs.nixlmosaic_g3.agent_config["disks"] == [
+            {"path": f"/tmp/rank{rank}.v2", "create": False}
+        ]
+
+    encoded[1]["devices"][0]["identity"] = encoded[0]["devices"][0]["identity"]
+    with pytest.raises(ValueError, match="unique across ranks"):
+        _make_tier(
+            monkeypatch,
+            RecordingKVCR(),
+            kvcr_service_socket_path="/tmp/kvcr.sock",
+            compatibility_digest=digest.hex(),
+            guard_ssd_mode="shared",
+            guard_ssd_assignments=encoded,
+            control_ports=[7001, 7002],
+            guard_ssd_disk_paths=[["/tmp/rank0.v2"], ["/tmp/rank1.v2"]],
+            data_parallel_rank_local=0,
+            nixlmosaic_g3={"namespace": "test.hex-v1", "agent_config": {"disks": [{}]}},
+            forbid_resources=True,
+        )
+
+
+def test_kvcr_guard_ssd_requires_complete_configuration(monkeypatch):
+    with pytest.raises(ValueError, match="must be configured together"):
+        _make_tier(
+            monkeypatch, RecordingKVCR(), guard_ssd_mode="shared", forbid_resources=True
+        )
 
 
 def test_kvcr_tier_converts_g3_paths(monkeypatch, tmp_path):

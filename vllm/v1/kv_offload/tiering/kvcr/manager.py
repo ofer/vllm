@@ -309,6 +309,9 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         local_dram_backend: str = "UCX",
         remote_fw_dram_backend: str = "UCX",
         backpressure_detector: "BackpressureDetector | None" = None,
+        guard_ssd_mode: str | None = None,
+        guard_ssd_assignments: list[dict[str, Any]] | None = None,
+        guard_ssd_disk_paths: list[list[str]] | None = None,
     ) -> None:
         super().__init__(
             offloading_spec, primary_kv_view, tier_type, backpressure_detector
@@ -363,6 +366,101 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             )
         if any(not 1 <= port <= 65535 for port in control_ports):
             raise ValueError("control_ports must be between 1 and 65535")
+        guard_ssd_options: dict[str, Any] = {}
+        if (
+            len(
+                {
+                    guard_ssd_mode is None,
+                    guard_ssd_assignments is None,
+                    guard_ssd_disk_paths is None,
+                }
+            )
+            != 1
+        ):
+            raise ValueError(
+                "guard_ssd_mode, guard_ssd_assignments and guard_ssd_disk_paths "
+                "must be configured together"
+            )
+        if guard_ssd_mode is not None:
+            if guard_ssd_mode not in ("disk", "shared"):
+                raise ValueError("guard_ssd_mode must be disk or shared")
+            if kvcr_service_socket_path is None or nixlmosaic_g3 is None:
+                raise ValueError("Guard SSD requires a Guard service and nixlmosaic_g3")
+            if not isinstance(guard_ssd_assignments, list) or len(
+                guard_ssd_assignments
+            ) != len(control_ports):
+                raise ValueError(
+                    "guard_ssd_assignments must have one entry per control port"
+                )
+            if not isinstance(guard_ssd_disk_paths, list) or len(
+                guard_ssd_disk_paths
+            ) != len(control_ports):
+                raise ValueError("guard_ssd_disk_paths must have one entry per rank")
+            # Keep legacy installations usable when this option is not enabled.
+            import msgspec
+            from kvcr.guard_ssd import SSDAssignment
+
+            assignments = [
+                msgspec.convert(item, type=SSDAssignment)
+                for item in guard_ssd_assignments
+            ]
+            assert compatibility_digest is not None and mosaic_config is not None
+            if mosaic_config.placement is not None:
+                raise ValueError("Guard SSD does not support Mosaic placement")
+            digest = bytes.fromhex(compatibility_digest)
+            identities: set[bytes] = set()
+            paths: set[Path] = set()
+            templates = mosaic_config.agent_config.get("disks")
+            if not isinstance(templates, list) or not templates:
+                raise ValueError("Guard SSD requires Mosaic disk templates")
+            for rank, assignment in enumerate(assignments):
+                if assignment.group != f"pool_{rank}".encode():
+                    raise ValueError(
+                        "Guard SSD assignment group must match local DP rank"
+                    )
+                if assignment.namespace != mosaic_config.namespace.encode():
+                    raise ValueError("Guard SSD assignment namespace must match Mosaic")
+                if assignment.compatibility_digest != digest:
+                    raise ValueError("Guard SSD assignment digest must match Guard")
+                rank_paths = guard_ssd_disk_paths[rank]
+                if (
+                    not isinstance(rank_paths, list)
+                    or len(rank_paths) != len(assignment.devices)
+                    or len(rank_paths) != len(templates)
+                ):
+                    raise ValueError("Guard SSD disk paths must match device templates")
+                for path in rank_paths:
+                    if not isinstance(path, str) or not path:
+                        raise ValueError(
+                            "Guard SSD disk paths must be nonempty strings"
+                        )
+                    resolved = Path(path).resolve()
+                    if resolved in paths:
+                        raise ValueError(
+                            "Guard SSD disk paths must be unique across ranks"
+                        )
+                    paths.add(resolved)
+                for device in assignment.devices:
+                    if device.identity in identities:
+                        raise ValueError(
+                            "Guard SSD device identities must be unique across ranks"
+                        )
+                    identities.add(device.identity)
+            disks = []
+            for template, path in zip(templates, guard_ssd_disk_paths[dp_local_rank]):
+                if not isinstance(template, dict) or template.get("create", False):
+                    raise ValueError("Guard SSD requires existing disk templates")
+                disks.append({**template, "path": path, "create": False})
+            mosaic_values = dict(nixlmosaic_g3)
+            mosaic_values["agent_config"] = {
+                **mosaic_config.agent_config,
+                "disks": disks,
+            }
+            mosaic_config = NixlMosaicG3Options(**mosaic_values)
+            guard_ssd_options = {
+                "ssd_mode": guard_ssd_mode,
+                "ssd_assignment": assignments[dp_local_rank],
+            }
         control = ZmqPeerControlChannel(
             control_host,
             control_ports[dp_local_rank],
@@ -408,6 +506,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 kvcr_service_socket_path=kvcr_service_socket_path,
                 guard_index=dp_local_rank,
                 compatibility_digest=compatibility_digest,
+                **guard_ssd_options,
             )
             if kvcr_service_socket_path is not None and compatibility_digest is not None
             else None

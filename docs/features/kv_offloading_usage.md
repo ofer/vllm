@@ -569,3 +569,28 @@ Set `max_object_bytes` large enough for an offload block. Assign private storage
 paths and control ports to each replica. Supply the matching router-hint source
 information through the existing KVCR routing integration. For inventory
 publication, also use `--kv-events-config '{"enable_kv_cache_events":true}'`.
+
+To opt into Guard-managed Mosaic SSD ownership, configure
+`kvcr_service_socket_path`, a hexadecimal `compatibility_digest`,
+`guard_ssd_mode` (`"shared"` or `"disk"`), `guard_ssd_assignments`, and
+`guard_ssd_disk_paths` on the KVCR tier, along with `nixlmosaic_g3`. The
+serving environment must use KVCR and SSD Pooling builds that support Guard
+SSD grants and shared live-index recovery; the older Mosaic dependency noted
+above does not supply this feature. The
+assignments array has one entry
+per `control_ports` entry, in local data-parallel rank order. Each entry is
+the JSON representation of KVCR's `SSDAssignment`: `group`, `namespace`,
+and `compatibility_digest` are base64-encoded bytes, and `devices` is an array
+of device descriptors. Each descriptor has base64 `identity` and `incarnation`
+bytes and integer `capacity_bytes`, `unit_bytes`, `min_object_bytes`,
+`max_key_bytes`, `data_units`, `data_offset`, and `snapshot_region_bytes`.
+Use `msgspec.to_builtins(assignment)` to produce this representation from a
+validated KVCR assignment. Group must be `pool_<local rank>` in bytes, the
+namespace and digest must match the tier, and device identities must be
+distinct across local ranks. The descriptors must match the existing v2 media;
+Guard SSD mode does not format disks. `guard_ssd_disk_paths` contains a list of
+paths per local rank, ordered like that rank's device descriptors. The Mosaic
+`agent_config.disks` list provides one template per path; Guard replaces each
+template's path with the selected rank's path and requires `create: false`.
+Paths must be distinct across ranks. Mosaic placement is unsupported with Guard.
+Omitting the Guard SSD settings retains the existing Guard behavior.
